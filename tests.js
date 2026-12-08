@@ -374,6 +374,97 @@ var bPrime = json1.type.transform(b, a, "right");
 assert.deepStrictEqual(json1.type.apply(left, bPrime), { text: "aL😀Rb" });
 assert.deepStrictEqual(json1.type.apply(right, aPrime), { text: "aL😀Rb" });
 
+// Independent edits must both survive, not merely converge to the same
+// (possibly incorrect) snapshot. Check the two transform directions.
+function checkConcurrentUnicode(base, opA, opB, expected, label) {
+	var afterA = json1.type.apply(clone(base), opA);
+	var afterB = json1.type.apply(clone(base), opB);
+	assert.deepStrictEqual(json1.type.apply(afterB,
+		json1.type.transform(opA, opB, "left")), expected, label + ": A after B");
+	assert.deepStrictEqual(json1.type.apply(afterA,
+		json1.type.transform(opB, opA, "right")), expected, label + ": B after A");
+}
+
+function diffText(before, after) {
+	return jsondiff({ t: before }, { t: after }, diffMatchPatch, json1, textUnicode);
+}
+
+function removeText(offset, value) {
+	return json1.editOp(["t"], textUnicode.type, textUnicode.remove(offset, value));
+}
+
+function insertText(offset, value) {
+	return json1.editOp(["t"], textUnicode.type, textUnicode.insert(offset, value));
+}
+
+function replaceText(offset, before, after) {
+	return json1.type.compose(removeText(offset, before), insertText(offset, after));
+}
+
+// Exact reproduction from @kbadk's review: a shared high surrogate at the
+// end of an equality must not swallow the entire preceding ASCII prefix.
+var reviewBase = { t: "abc".repeat(5) + "😀" };
+var reviewA = diffText(reviewBase.t, "abc".repeat(5) + "😃");
+var reviewB = removeText(0, 3);
+var reviewExpected = { t: "abc".repeat(4) + "😃" };
+assert.deepStrictEqual(reviewA, replaceText(15, "😀", "😃"),
+	"review: only replace the emoji");
+checkConcurrentUnicode(reviewBase, reviewA, reviewB, reviewExpected, "review reproduction");
+checkConcurrentUnicode(reviewBase, reviewA, diffText(reviewBase.t, "abc".repeat(4) + "😀"),
+	reviewExpected, "review reproduction with generated deletion");
+
+// Distinct high surrogates with the same low surrogate: the equality
+// starts inside the pair and must preserve the following common suffix.
+var lowBefore = "\uD83D\uDE00";
+var lowAfter = "\uD83E\uDE00";
+var suffixBase = { t: lowBefore + "abcdefghij" };
+var suffixA = diffText(suffixBase.t, lowAfter + "abcdefghij");
+assert.deepStrictEqual(suffixA, replaceText(0, lowBefore, lowAfter),
+	"shared low surrogate: only replace the supplementary character");
+checkConcurrentUnicode(suffixBase, suffixA, removeText(8, 3),
+	{ t: lowAfter + "abcdefg" }, "concurrent suffix deletion");
+
+// One equality can start AND end inside different surrogate pairs. Keep
+// its safe interior intact so concurrent changes to that text survive.
+var interiorBase = { t: lowBefore + "middle" + "😄" };
+var interiorA = diffText(interiorBase.t, lowAfter + "middle" + "😁");
+var interiorExpectedOp = json1.type.compose(
+	replaceText(0, lowBefore, lowAfter), replaceText(7, "😄", "😁"));
+assert.deepStrictEqual(interiorA, interiorExpectedOp,
+	"preserve equality between two changed supplementary characters");
+checkConcurrentUnicode(interiorBase, interiorA, replaceText(1, "middle", "CENTER"),
+	{ t: lowAfter + "CENTER😁" }, "concurrent interior replacement");
+
+// Exercise insertions, deletions and replacements on either side of an
+// emoji replacement, including code-point offsets after the emoji.
+var aroundBase = { t: "left😀right" };
+var aroundA = diffText(aroundBase.t, "left😃right");
+[
+	["prefix insertion", insertText(2, "!"), "le!ft😃right"],
+	["suffix insertion", insertText(7, "!"), "left😃ri!ght"],
+	["prefix deletion", removeText(0, 2), "ft😃right"],
+	["suffix deletion", removeText(7, 3), "left😃ri"],
+	["prefix replacement", replaceText(0, "le", "LE"), "LEft😃right"],
+	["suffix replacement", replaceText(7, "ght", "GHT"), "left😃riGHT"]
+].forEach(function([label, op, expected]) {
+	checkConcurrentUnicode(aroundBase, aroundA, op, { t: expected }, label);
+});
+
+// Generated disjoint edits on either side of a surrogate-sharing emoji
+// replacement, with independent known merged snapshots.
+for (var localitySample = 1; localitySample <= 64; localitySample++) {
+	var leftText = "a".repeat(localitySample) + "L";
+	var rightText = "R" + "z".repeat(localitySample);
+	var localityBase = { t: leftText + "😀" + rightText };
+	var localityA = diffText(localityBase.t, leftText + "😃" + rightText);
+	assert.deepStrictEqual(localityA, replaceText(leftText.length, "😀", "😃"),
+		"generated locality " + localitySample);
+	var localityB = diffText(localityBase.t, "!" + leftText + "😀" + rightText.slice(0, -1));
+	checkConcurrentUnicode(localityBase, localityA, localityB,
+		{ t: "!" + leftText + "😃" + rightText.slice(0, -1) },
+		"generated disjoint edits " + localitySample);
+}
+
 console.log("Unicode regression fixtures, 10000 generated cases, replay and convergence passed.");
 
 console.log("No errors!");

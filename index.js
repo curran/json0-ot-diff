@@ -33,7 +33,17 @@ function unicodeDiffs(oldValue, newValue, diffMatchPatch) {
 	var result = [], oldOffset = 0, newOffset = 0;
 	var removed = "", inserted = "";
 
-	diffs.forEach(function([type, value]) {
+	// Only buffer the fragments that actually straddle an unsafe boundary.
+	// An equality can include a long unchanged run before a high surrogate
+	// or after a low surrogate. Preserve that run as a retain, rather than
+	// turning it into a delete/insert that could overwrite concurrent edits.
+	function unsafeBoundary(oldIndex, newIndex) {
+		return splitsSurrogatePair(oldValue, oldIndex) ||
+			splitsSurrogatePair(newValue, newIndex);
+	}
+
+	function append(type, value) {
+		if (!value) return;
 		if (type !== diffMatchPatch.DIFF_INSERT) {
 			removed += value;
 			oldOffset += value.length;
@@ -42,10 +52,7 @@ function unicodeDiffs(oldValue, newValue, diffMatchPatch) {
 			inserted += value;
 			newOffset += value.length;
 		}
-		if (splitsSurrogatePair(oldValue, oldOffset) ||
-			splitsSurrogatePair(newValue, newOffset)) {
-			return;
-		}
+		if (unsafeBoundary(oldOffset, newOffset)) return;
 		if (removed === inserted) {
 			if (removed) result.push([diffMatchPatch.DIFF_EQUAL, removed]);
 		} else {
@@ -53,6 +60,27 @@ function unicodeDiffs(oldValue, newValue, diffMatchPatch) {
 			if (inserted) result.push([diffMatchPatch.DIFF_INSERT, inserted]);
 		}
 		removed = inserted = "";
+	}
+
+	diffs.forEach(function([type, value]) {
+		if (type !== diffMatchPatch.DIFF_EQUAL || !value) {
+			append(type, value);
+			return;
+		}
+
+		// If an equality begins inside a pair, its first unit is a low
+		// surrogate; if it ends inside a pair, its last unit is a high
+		// surrogate. Neither belongs to the independently retained run.
+		var start = unsafeBoundary(oldOffset, newOffset) ? 1 : 0;
+		var end = value.length - (unsafeBoundary(oldOffset + value.length,
+			newOffset + value.length) ? 1 : 0);
+		if (start >= end) {
+			append(type, value);
+			return;
+		}
+		append(type, value.slice(0, start));
+		append(type, value.slice(start, end));
+		append(type, value.slice(end));
 	});
 	return result;
 }
